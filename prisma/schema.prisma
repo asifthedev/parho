@@ -1,0 +1,228 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "mongodb"
+  url      = env("DATABASE_URL")
+}
+
+// ---------- Better Auth (email + password) ----------
+// Better Auth makes its own string ids, so ids are plain strings, not ObjectIds.
+
+model User {
+  id            String         @id @map("_id")
+  name          String
+  email         String         @unique
+  emailVerified Boolean        @default(false)
+  image         String?
+  createdAt     DateTime       @default(now())
+  updatedAt     DateTime       @updatedAt
+  sessions      Session[]
+  accounts      Account[]
+  books         Book[]
+  translations  Translation[]
+  asks          Ask[]
+  conversations Conversation[]
+  keys          UserKeys?
+
+  @@map("user")
+}
+
+model Session {
+  id        String   @id @map("_id")
+  expiresAt DateTime
+  token     String   @unique
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  ipAddress String?
+  userAgent String?
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@map("session")
+}
+
+model Account {
+  id                    String    @id @map("_id")
+  accountId             String
+  providerId            String
+  userId                String
+  user                  User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  accessToken           String?
+  refreshToken          String?
+  idToken               String?
+  accessTokenExpiresAt  DateTime?
+  refreshTokenExpiresAt DateTime?
+  scope                 String?
+  password              String?
+  createdAt             DateTime  @default(now())
+  updatedAt             DateTime  @updatedAt
+
+  @@index([userId])
+  @@map("account")
+}
+
+model Verification {
+  id         String   @id @map("_id")
+  identifier String
+  value      String
+  expiresAt  DateTime
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  @@index([identifier])
+  @@map("verification")
+}
+
+// ---------- Parho ----------
+// A book is identified by the SHA-256 of its PDF (`hash`), the same id the browser cache uses.
+// The PDF itself lives in Cloudflare R2 under `fileKey`.
+
+model Book {
+  id        String   @id @default(auto()) @map("_id") @db.ObjectId
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  hash      String
+  title     String
+  numPages  Int      @default(0)
+  lastPage  Int      @default(1)
+  size      Int
+  fileKey   String
+  // False until the browser finished uploading the PDF to R2.
+  uploaded  Boolean  @default(false)
+  // Set by an admin: every signed-in user sees this book in "Public books".
+  public    Boolean  @default(false)
+  addedAt   DateTime @default(now())
+  openedAt  DateTime @default(now())
+
+  @@unique([userId, hash])
+  @@index([public])
+  @@map("books")
+}
+
+model Translation {
+  id        String   @id @default(auto()) @map("_id") @db.ObjectId
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  bookHash  String
+  page      Int
+  // PageTranslation: { blocks, glossary }
+  data      Json
+  model     String
+  // LangId of the translation; missing on rows saved before languages existed (= Roman Urdu).
+  lang      String?
+  // { model, issues } from the second-model review.
+  review    Json?
+  v         Int
+  createdAt DateTime @default(now())
+
+  @@unique([userId, bookHash, page])
+  @@map("translations")
+}
+
+// One Explain or Translate request on a selection.
+model Ask {
+  id        String   @id @default(auto()) @map("_id") @db.ObjectId
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  bookHash  String
+  page      Int
+  mode      String
+  selection String
+  // JPEG data URL of a selected area, for scanned pages.
+  image     String?
+  text      String
+  createdAt DateTime @default(now())
+
+  @@index([userId, bookHash, createdAt])
+  @@map("asks")
+}
+
+// One Talk (voice) call and its transcript.
+model Conversation {
+  id        String         @id @default(auto()) @map("_id") @db.ObjectId
+  userId    String
+  user      User           @relation(fields: [userId], references: [id], onDelete: Cascade)
+  bookHash  String
+  page      Int
+  selection String
+  image     String?
+  messages  VoiceMessage[]
+  createdAt DateTime       @default(now())
+
+  @@index([userId, bookHash, createdAt])
+  @@map("conversations")
+}
+
+// Each user's own API keys. Keys are AES-256-GCM encrypted with KEYS_SECRET and never sent back to the browser.
+model UserKeys {
+  id                String   @id @default(auto()) @map("_id") @db.ObjectId
+  userId            String   @unique
+  user              User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  gemini            String?
+  elevenLabs        String?
+  // The ElevenLabs agent that "Talk" uses, in the user's own ElevenLabs account.
+  elevenLabsAgentId String?
+  // Set when the provider said the user's quota or credits ran out; cleared after the next success.
+  geminiLimitAt     DateTime?
+  elevenLabsLimitAt DateTime?
+  // Which version of Parho's agent settings (voice, prompt) was last applied to the agent.
+  agentVersion      Int?
+  updatedAt         DateTime @updatedAt
+
+  @@map("user_keys")
+}
+
+type VoiceMessage {
+  role        String
+  text        String
+  interrupted Boolean @default(false)
+}
+
+// ---------- Plans and usage ----------
+// Paid plans are switched on by an admin for now (payments are arranged on WhatsApp).
+
+model Membership {
+  id        String   @id @default(auto()) @map("_id") @db.ObjectId
+  userId    String   @unique
+  // "free" | "reader" | "scholar"
+  plan      String   @default("free")
+  updatedAt DateTime @updatedAt
+
+  @@map("memberships")
+}
+
+// Pages translated with Parho's keys, per calendar month ("2026-11").
+model UsageMonth {
+  id     String @id @default(auto()) @map("_id") @db.ObjectId
+  userId String
+  period String
+  pages  Int    @default(0)
+
+  @@unique([userId, period])
+  @@map("usage_months")
+}
+
+// One Talk call on Parho's ElevenLabs key. `granted` seconds count until the real length is reported.
+model VoiceCall {
+  id             String   @id @default(auto()) @map("_id") @db.ObjectId
+  userId         String
+  granted        Int
+  seconds        Int?
+  conversationId String?
+  createdAt      DateTime @default(now())
+
+  @@index([userId, createdAt])
+  @@map("voice_calls")
+}
+
+// Small server-wide settings, e.g. the ElevenLabs agent Parho created for Talk.
+model AppSetting {
+  id    String @id @default(auto()) @map("_id") @db.ObjectId
+  key   String @unique
+  value String
+
+  @@map("app_settings")
+}
